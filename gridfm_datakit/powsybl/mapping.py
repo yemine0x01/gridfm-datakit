@@ -69,10 +69,13 @@ def build_p2g_maps(
     all perturbed scenarios, because perturbations preserve element identity
     and row ordering.
 
-    pypowsybl 1.16 exports disconnected branches out of service, older
-    releases leave them out, and no release writes a branch with an end on a
-    bus it skips.  The branch map then follows the branches the export kept,
-    told apart by the row count, and the others have no entry.
+    pypowsybl 1.16 exports a disconnected branch out of service, between the
+    buses its ends would connect to.  Older releases leave it out, and no
+    release writes a branch with an end on a bus it skips.  The branch map
+    walks lines, then 2-winding transformers, along the export rows.  A
+    disconnected branch takes the next row only if that row is out of service
+    with its ends, and a connected branch whose row has other end buses
+    raises ``ValueError``.
 
     Parameters
     ----------
@@ -122,22 +125,36 @@ def build_p2g_maps(
     }
 
     # -------------------------------------------------------------------------
-    # 2. Branch map — direct enumeration (lines, transformers, ...)
+    # 2. Branch map - the rows of the MATPOWER export, in pypowsybl order
     # -------------------------------------------------------------------------
-    pp_buses = set(map_bus_p2g)
-    branch_frames = (pp_net.get_lines(), pp_net.get_2_windings_transformers())
-    export_all = sum(map(len, branch_frames)) == network.branches.shape[0]
-    offset = 0
+    bb_bus = pp_net.get_bus_breaker_view_buses(attributes=["bus_id"])["bus_id"]
+    ends = ["bus1_id", "bus2_id", "bus_breaker_bus1_id", "bus_breaker_bus2_id"]
+    in_service = set(network.idx_branches_in_service.tolist())
+    row = 0
     map_branch_p2g: Dict[str, int] = {}
-    for df in branch_frames:
-        exported = df.index
-        if not export_all:
-            exported = exported[
-                df["bus1_id"].isin(pp_buses) & df["bus2_id"].isin(pp_buses)
+    for df in (
+        pp_net.get_lines(attributes=ends),
+        pp_net.get_2_windings_transformers(attributes=ends),
+    ):
+        for pp_branch_id, bus1, bus2, bb1, bb2 in df.itertuples():
+            buses = [
+                map_bus_p2g.get(bus or bb_bus.get(bb, ""))
+                for bus, bb in ((bus1, bb1), (bus2, bb2))
             ]
-        for row, pp_branch_id in enumerate(exported):
-            map_branch_p2g[pp_branch_id] = offset + row
-        offset += len(exported)
+            if None in buses:
+                continue
+            same_ends = row < network.branches.shape[0] and sorted(
+                network.branches[row, [F_BUS, T_BUS]],
+            ) == sorted(buses)
+            connected = bool(bus1 and bus2)
+            if connected and not same_ends:
+                _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g)
+                raise ValueError(
+                    f"MATPOWER branch row {row} does not describe pypowsybl branch {pp_branch_id}",
+                )
+            if connected or (same_ends and row not in in_service):
+                map_branch_p2g[pp_branch_id] = row
+                row += 1
 
     _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g)
     return MappingP2G(
