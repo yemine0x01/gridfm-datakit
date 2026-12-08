@@ -556,3 +556,53 @@ def test_bus_row_named_after_the_id_of_a_named_bus(monkeypatch):
 
     _alter_export(monkeypatch, use_ids)
     assert powsybl.build_p2g_maps(net, pp_net).bus["VL1_0"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Injections the export nets out of a bus load stay counted once
+# ---------------------------------------------------------------------------
+
+
+def _folded_generator():
+    pp_net = powsybl.to_powsybl(_chain([(1, 50, 1), (5, 11, 1), (5, 22, 1)])).pp_net
+    pp_net.update_generators(
+        id="GEN-5#0",
+        voltage_regulator_on=False,
+        target_p=7.0,
+        target_q=3.0,
+    )
+    return pp_net
+
+
+def _battery():
+    pp_net = powsybl.to_powsybl(_chain([(1, 50, 1), (5, 11, 1)])).pp_net
+    gen = pp_net.get_generators(all_attributes=True).loc["GEN-5"]
+    pp_net.create_batteries(
+        id="BAT-5",
+        voltage_level_id=gen["voltage_level_id"],
+        bus_id=gen["bus_breaker_bus_id"],
+        target_p=4.0,
+        target_q=1.0,
+        min_p=-10.0,
+        max_p=10.0,
+    )
+    return pp_net
+
+
+@pytest.mark.parametrize("build", [_folded_generator, _battery])
+def test_update_keeps_the_loads_of_a_netted_bus(build):
+    """Writing back the network from_powsybl built leaves every load as it was."""
+    pp_net = build()
+    net = powsybl.from_powsybl(pp_net)
+    mapping = powsybl.build_p2g_maps(net, pp_net)
+    assert any(p or q for p, q in mapping.folded.values())
+    pp_net.per_unit = False
+    before = pp_net.get_loads()[["p0", "q0"]].copy()
+    update_powsybl(pp_net, net, mapping)
+    pp_net.per_unit = False
+    assert np.allclose(pp_net.get_loads()[["p0", "q0"]], before)
+
+
+def test_to_powsybl_maps_fold_nothing():
+    """A network built from the gridfm tables has no netted injection."""
+    assert powsybl.to_powsybl(_chain([(1, 50, 1), (5, 11, 1)])).mapping_p2g.folded == {}

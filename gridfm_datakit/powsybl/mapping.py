@@ -1,5 +1,5 @@
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,7 +8,7 @@ import scipy.io
 
 from gridfm_datakit.network import Network
 from gridfm_datakit.utils.idx_brch import F_BUS, T_BUS
-from gridfm_datakit.utils.idx_bus import BASE_KV, BUS_I
+from gridfm_datakit.utils.idx_bus import BASE_KV, BUS_I, PD, QD
 from gridfm_datakit.utils.idx_gen import GEN_BUS, MBASE, PG
 
 from .api import check_powsybl_available
@@ -29,12 +29,18 @@ class MappingP2G:
     reverse_bus_index_mapping : Dict[int, int]
         ``{gfm_bus_index: original_bus_number}``. Power-flow bus results are
         keyed by that original number, the same way PowerModels keys them.
+    folded : Dict[str, Tuple[float, float]]
+        ``{pp_bus_id: (p, q)}`` in MW and MVAr, the injection of the
+        generators the export leaves out, batteries and LCC stations, which
+        the MATPOWER export nets out of the bus load.  Empty for the maps of
+        ``to_powsybl``.
     """
 
     bus: Dict[str, float]
     branch: Dict[str, int]
     gen: Dict[str, int]
     reverse_bus_index_mapping: Dict[int, int]
+    folded: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +135,7 @@ def build_p2g_maps(
             int(row): int(orig)
             for row, orig in network.reverse_bus_index_mapping.items()
         },
+        folded=_folded_injections(network, pp_net, map_bus_p2g),
     )
 
 
@@ -350,3 +357,29 @@ def _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g) -> None:
             raise ValueError(
                 f"MATPOWER generator row {row} does not describe pypowsybl generator {pp_gen_id}",
             )
+
+
+def _folded_injections(
+    network: Network,
+    pp_net,
+    map_bus_p2g: Dict[str, float],
+) -> Dict[str, Tuple[float, float]]:
+    """Return the injection the export netted out of the load of each loaded bus.
+
+    It is the gap between the pypowsybl loads of a bus and its exported Pd and
+    Qd.  The elements behind it keep their set-points in pypowsybl, so
+    ``update_powsybl`` adds it back onto the loads.
+    """
+    per_unit = pp_net.per_unit
+    pp_net.per_unit = False
+    try:
+        loads = pp_net.get_loads(attributes=["bus_id", "p0", "q0"])
+    finally:
+        pp_net.per_unit = per_unit
+    loads = loads[loads["bus_id"].isin(set(map_bus_p2g))]
+    totals = loads.groupby("bus_id")[["p0", "q0"]].sum()
+    rows = [int(map_bus_p2g[pp_bus_id]) for pp_bus_id in totals.index]
+    gaps = totals.to_numpy() - network.buses[rows][:, [PD, QD]]
+    return {
+        pp_bus_id: (float(p), float(q)) for pp_bus_id, (p, q) in zip(totals.index, gaps)
+    }
