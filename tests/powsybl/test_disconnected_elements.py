@@ -1,5 +1,6 @@
 """Elements the MATPOWER export leaves out or writes out of service."""
 
+import numpy as np
 import pytest
 
 import gridfm_datakit.powsybl as powsybl
@@ -93,6 +94,20 @@ def test_disconnected_line_next_to_three_winding_transformer():
             assert int(mapping.bus[bus2]) == int(net.branches[row, T_BUS])
     if line in mapping.branch:
         assert net.branches[mapping.branch[line], BR_STATUS] == 0
+
+
+def test_update_keeps_the_loads_next_to_skipped_buses():
+    """A network whose LCC line leads to buses the export skips round-trips."""
+    import pypowsybl as pp
+
+    pp_net = pp.network.create_four_substations_node_breaker_network()
+    net = powsybl.from_powsybl(pp_net)
+    mapping = powsybl.build_p2g_maps(net, pp_net)
+    pp_net.per_unit = False
+    before = pp_net.get_loads()[["p0", "q0"]].copy()
+    update_powsybl(pp_net, net, mapping)
+    pp_net.per_unit = False
+    assert np.allclose(pp_net.get_loads()[["p0", "q0"]], before)
 
 
 def test_branch_row_of_another_branch_raises():
