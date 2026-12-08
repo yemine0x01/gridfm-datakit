@@ -15,7 +15,8 @@ pytestmark = pytest.mark.skipif(
 class TestSeveralLoadsOnOneBus:
     """from_powsybl sums the loads of a bus, update_powsybl splits it back."""
 
-    def test_update_keeps_every_load(self):
+    @pytest.mark.parametrize("battery", [False, True])
+    def test_update_keeps_every_load(self, battery):
         import pypowsybl as pp
 
         pp_net = pp.network.create_ieee14()
@@ -26,6 +27,16 @@ class TestSeveralLoadsOnOneBus:
             p0=10.0,
             q0=2.0,
         )
+        if battery:
+            pp_net.create_batteries(
+                id="B4-BAT",
+                voltage_level_id="VL4",
+                bus_id="B4",
+                target_p=4.0,
+                target_q=1.0,
+                min_p=-10.0,
+                max_p=10.0,
+            )
         net = powsybl.from_powsybl(pp_net)
         mapping = powsybl.build_p2g_maps(net, pp_net)
         pp_net.per_unit = False
