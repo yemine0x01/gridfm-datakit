@@ -1,5 +1,5 @@
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,7 +8,7 @@ import scipy.io
 
 from gridfm_datakit.network import Network
 from gridfm_datakit.utils.idx_brch import F_BUS, T_BUS
-from gridfm_datakit.utils.idx_bus import BASE_KV, BUS_I
+from gridfm_datakit.utils.idx_bus import BASE_KV, BUS_I, PD, QD
 from gridfm_datakit.utils.idx_gen import GEN_BUS, MBASE, PG
 
 from .api import check_powsybl_available
@@ -29,12 +29,18 @@ class MappingP2G:
     reverse_bus_index_mapping : Dict[int, int]
         ``{gfm_bus_index: original_bus_number}``. Power-flow bus results are
         keyed by that original number, the same way PowerModels keys them.
+    folded : Dict[str, Tuple[float, float]]
+        ``{pp_bus_id: (p, q)}`` in MW and MVAr, the injection of the
+        generators the export leaves out, batteries and LCC stations, which
+        the MATPOWER export nets out of the bus load.  Empty for the maps of
+        ``to_powsybl``.
     """
 
     bus: Dict[str, float]
     branch: Dict[str, int]
     gen: Dict[str, int]
     reverse_bus_index_mapping: Dict[int, int]
+    folded: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -63,10 +69,13 @@ def build_p2g_maps(
     all perturbed scenarios, because perturbations preserve element identity
     and row ordering.
 
-    pypowsybl 1.16 exports disconnected branches out of service, older
-    releases leave them out, and no release writes a branch with an end on a
-    bus it skips.  The branch map then follows the branches the export kept,
-    told apart by the row count, and the others have no entry.
+    pypowsybl 1.16 exports a disconnected branch out of service, between the
+    buses its ends would connect to.  Older releases leave it out, and no
+    release writes a branch with an end on a bus it skips.  The branch map
+    walks lines, then 2-winding transformers, along the export rows.  A
+    disconnected branch takes the next row only if that row is out of service
+    with its ends, and a connected branch whose row has other end buses
+    raises ``ValueError``.
 
     Parameters
     ----------
@@ -116,22 +125,36 @@ def build_p2g_maps(
     }
 
     # -------------------------------------------------------------------------
-    # 2. Branch map — direct enumeration (lines, transformers, ...)
+    # 2. Branch map - the rows of the MATPOWER export, in pypowsybl order
     # -------------------------------------------------------------------------
-    pp_buses = set(map_bus_p2g)
-    branch_frames = (pp_net.get_lines(), pp_net.get_2_windings_transformers())
-    export_all = sum(map(len, branch_frames)) == network.branches.shape[0]
-    offset = 0
+    bb_bus = pp_net.get_bus_breaker_view_buses(attributes=["bus_id"])["bus_id"]
+    ends = ["bus1_id", "bus2_id", "bus_breaker_bus1_id", "bus_breaker_bus2_id"]
+    in_service = set(network.idx_branches_in_service.tolist())
+    row = 0
     map_branch_p2g: Dict[str, int] = {}
-    for df in branch_frames:
-        exported = df.index
-        if not export_all:
-            exported = exported[
-                df["bus1_id"].isin(pp_buses) & df["bus2_id"].isin(pp_buses)
+    for df in (
+        pp_net.get_lines(attributes=ends),
+        pp_net.get_2_windings_transformers(attributes=ends),
+    ):
+        for pp_branch_id, bus1, bus2, bb1, bb2 in df.itertuples():
+            buses = [
+                map_bus_p2g.get(bus or bb_bus.get(bb, ""))
+                for bus, bb in ((bus1, bb1), (bus2, bb2))
             ]
-        for row, pp_branch_id in enumerate(exported):
-            map_branch_p2g[pp_branch_id] = offset + row
-        offset += len(exported)
+            if None in buses:
+                continue
+            same_ends = row < network.branches.shape[0] and sorted(
+                network.branches[row, [F_BUS, T_BUS]],
+            ) == sorted(buses)
+            connected = bool(bus1 and bus2)
+            if connected and not same_ends:
+                _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g)
+                raise ValueError(
+                    f"MATPOWER branch row {row} does not describe pypowsybl branch {pp_branch_id}",
+                )
+            if connected or (same_ends and row not in in_service):
+                map_branch_p2g[pp_branch_id] = row
+                row += 1
 
     _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g)
     return MappingP2G(
@@ -142,6 +165,7 @@ def build_p2g_maps(
             int(row): int(orig)
             for row, orig in network.reverse_bus_index_mapping.items()
         },
+        folded=_folded_injections(network, pp_net, map_bus_p2g),
     )
 
 
@@ -363,3 +387,29 @@ def _check_rows(pp_net, mpc, map_bus_p2g, map_gen_p2g) -> None:
             raise ValueError(
                 f"MATPOWER generator row {row} does not describe pypowsybl generator {pp_gen_id}",
             )
+
+
+def _folded_injections(
+    network: Network,
+    pp_net,
+    map_bus_p2g: Dict[str, float],
+) -> Dict[str, Tuple[float, float]]:
+    """Return the injection the export netted out of the load of each loaded bus.
+
+    It is the gap between the pypowsybl loads of a bus and its exported Pd and
+    Qd.  The elements behind it keep their set-points in pypowsybl, so
+    ``update_powsybl`` adds it back onto the loads.
+    """
+    per_unit = pp_net.per_unit
+    pp_net.per_unit = False
+    try:
+        loads = pp_net.get_loads(attributes=["bus_id", "p0", "q0"])
+    finally:
+        pp_net.per_unit = per_unit
+    loads = loads[loads["bus_id"].isin(set(map_bus_p2g))]
+    totals = loads.groupby("bus_id")[["p0", "q0"]].sum()
+    rows = [int(map_bus_p2g[pp_bus_id]) for pp_bus_id in totals.index]
+    gaps = totals.to_numpy() - network.buses[rows][:, [PD, QD]]
+    return {
+        pp_bus_id: (float(p), float(q)) for pp_bus_id, (p, q) in zip(totals.index, gaps)
+    }

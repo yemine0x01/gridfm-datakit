@@ -1,5 +1,6 @@
-"""Disconnected elements, which pypowsybl before 1.16 leaves out of the export."""
+"""Elements the MATPOWER export leaves out or writes out of service."""
 
+import numpy as np
 import pytest
 
 import gridfm_datakit.powsybl as powsybl
@@ -74,3 +75,47 @@ class TestDisconnectedElements:
         res = powsybl.get_pf_res(pp_net, 0.0, pf_metadata, mapping)
         assert len(res["solution"]["gen"]) == int(net.gens[:, GEN_STATUS].sum())
         assert len(res["solution"]["branch"]) == net.branches.shape[0]
+
+
+def test_disconnected_line_next_to_three_winding_transformer():
+    """Rows the export writes after the 2-winding transformers shift no branch."""
+    import pypowsybl as pp
+
+    pp_net = pp.network.create_micro_grid_be_network()
+    line = pp_net.get_lines().index[0]
+    pp_net.disconnect(line)
+    net = powsybl.from_powsybl(pp_net)
+    mapping = powsybl.build_p2g_maps(net, pp_net)
+    ends = pp_net.get_branches()[["bus1_id", "bus2_id"]]
+    for pp_branch_id, row in mapping.branch.items():
+        if pp_branch_id != line:
+            bus1, bus2 = ends.loc[pp_branch_id]
+            assert int(mapping.bus[bus1]) == int(net.branches[row, F_BUS])
+            assert int(mapping.bus[bus2]) == int(net.branches[row, T_BUS])
+    if line in mapping.branch:
+        assert net.branches[mapping.branch[line], BR_STATUS] == 0
+
+
+def test_update_keeps_the_loads_next_to_skipped_buses():
+    """A network whose LCC line leads to buses the export skips round-trips."""
+    import pypowsybl as pp
+
+    pp_net = pp.network.create_four_substations_node_breaker_network()
+    net = powsybl.from_powsybl(pp_net)
+    mapping = powsybl.build_p2g_maps(net, pp_net)
+    pp_net.per_unit = False
+    before = pp_net.get_loads()[["p0", "q0"]].copy()
+    update_powsybl(pp_net, net, mapping)
+    pp_net.per_unit = False
+    assert np.allclose(pp_net.get_loads()[["p0", "q0"]], before)
+
+
+def test_branch_row_of_another_branch_raises():
+    """A branch row with other end buses is refused."""
+    import pypowsybl as pp
+
+    pp_net = pp.network.create_ieee14()
+    net = powsybl.from_powsybl(pp_net)
+    net.branches[[0, 5]] = net.branches[[5, 0]]
+    with pytest.raises(ValueError, match="does not describe pypowsybl branch"):
+        powsybl.build_p2g_maps(net, pp_net)

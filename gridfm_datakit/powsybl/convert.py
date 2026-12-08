@@ -169,7 +169,9 @@ def update_powsybl(
 
     Applies bus loads, generator setpoints/status, branch connection status,
     and line/transformer impedances from *gfm_net* to *pp_net*.  A bus,
-    load or generator with no entry in the maps is left as it is.
+    load or generator with no entry in the maps is left as it is.  The loads
+    of a bus also take the injection ``mapping_p2g.folded`` records for it,
+    since the elements that supply it keep their set-points.
 
     Parameters
     ----------
@@ -197,10 +199,16 @@ def update_powsybl(
     load_id = loads.index.to_numpy()
     bus_id = loads["bus_id"].to_numpy()
     gfm_bus_idx = np.array([int(mapping_p2g.bus[i]) for i in bus_id])
+    folded = np.array([mapping_p2g.folded.get(i, (0.0, 0.0)) for i in bus_id])
+    folded = folded.reshape(-1, 2)
     pp_net.update_loads(
         id=load_id,
-        p0=(gfm_net.buses[gfm_bus_idx, PD] * _bus_shares(loads, "p0")).tolist(),
-        q0=(gfm_net.buses[gfm_bus_idx, QD] * _bus_shares(loads, "q0")).tolist(),
+        p0=(
+            (gfm_net.buses[gfm_bus_idx, PD] + folded[:, 0]) * _bus_shares(loads, "p0")
+        ).tolist(),
+        q0=(
+            (gfm_net.buses[gfm_bus_idx, QD] + folded[:, 1]) * _bus_shares(loads, "q0")
+        ).tolist(),
     )
 
     pp_net.per_unit = True
